@@ -1,15 +1,38 @@
+import json
 import os
-import requests
-from dotenv import load_dotenv
+import urllib.error
+import urllib.request
 
-headers = {
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36 Edg/128.0.0.0'
-}
+USER_AGENT = (
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+    'AppleWebKit/537.36 (KHTML, like Gecko) '
+    'Chrome/128.0.0.0 Safari/537.36 Edg/128.0.0.0'
+)
 
 
-def load_env():
-    load_dotenv()
-    return dict(os.environ)
+def parse_json(raw):
+    try:
+        return json.loads(raw)
+    except Exception:
+        return {'_raw': raw[:300]}
+
+
+def http(method, url, data=None, headers=None, timeout=20):
+    hdr = {'User-Agent': USER_AGENT}
+    body = None
+    if data is not None:
+        hdr['Content-Type'] = 'application/json'
+        body = json.dumps(data).encode('utf-8')
+    if headers:
+        hdr.update(headers)
+    req = urllib.request.Request(url, data=body, headers=hdr, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, parse_json(resp.read().decode('utf-8', 'replace'))
+    except urllib.error.HTTPError as exc:
+        return exc.code, parse_json(exc.read().decode('utf-8', 'replace'))
+    except Exception as exc:
+        return None, {'error': f'{type(exc).__name__}: {exc}'}
 
 
 def parse_base_urls(env):
@@ -18,77 +41,108 @@ def parse_base_urls(env):
     return [u.strip().rstrip('/') for u in raw.split(',') if u.strip()]
 
 
-def auth_headers(token):
-    h = dict(headers)
-    h['Access-Token'] = token
-    return h
-
-
-def login(base, email, password):
-    url = base + '/api/token'
+def mb(num):
     try:
-        response = requests.post(
-            url=url,
-            data={'email': email, 'passwd': password},
-            headers=headers,
-            timeout=15,
-        )
-    except requests.RequestException as exc:
-        print(f'登录请求失败 {base}: {exc}')
-        return None
-    if response.status_code != 200:
-        print(f'登录失败 {base}: HTTP {response.status_code}')
-        return None
-    try:
-        token = response.json()['token']
+        return round(int(num) / 1024 / 1024, 2)
     except Exception:
-        print(f'登录解析失败 {base}: {response.text[:200]}')
-        return None
-    if not token:
-        print(f'登录失败 {base}: 响应里没有 token')
+        return 0
+
+
+def sign_in(base, email, password):
+    status, data = http(
+        'POST',
+        base + '/api/auth/sign-in/email',
+        {'email': email, 'password': password},
+    )
+    token = data.get('token') if isinstance(data, dict) else None
+    if status != 200 or not token:
+        print(f'登录失败 {base}: HTTP {status} {str(data)[:200]}')
         return None
     return token
 
 
-def checkin(base, token):
-    url = base + '/api/user/checkin'
-    try:
-        response = requests.get(url=url, headers=auth_headers(token), timeout=15)
-        print(f'签到结果 {base}: {response.json()["result"]}')
-        return True
-    except Exception as exc:
-        print(f'签到失败 {base}: {exc}')
-        return False
-
-
-def get_user_info(base, token):
-    url = base + '/api/user/info'
-    try:
-        response = requests.get(url=url, headers=auth_headers(token), timeout=15)
-        return response.json()['result']['data']
-    except Exception as exc:
-        print(f'获取用户信息失败 {base}: {exc}')
+def get_access_token(base, refresh_token):
+    status, data = http(
+        'GET',
+        base + '/api/auth/token',
+        headers={'Authorization': 'Bearer ' + refresh_token},
+    )
+    token = data.get('token') if isinstance(data, dict) else None
+    if status != 200 or not token:
+        print(f'获取访问令牌失败 {base}: HTTP {status} {str(data)[:200]}')
         return None
+    return token
 
 
-def convert_traffic(base, token, traffic):
-    url = base + '/api/user/koukanntraffic'
-    try:
-        response = requests.get(
-            url=url,
-            headers=auth_headers(token),
-            params={'traffic': str(traffic)},
-            timeout=15,
-        )
-        print(f'流量转换结果 {base}: {response.json()["msg"]}')
-        return True
-    except Exception as exc:
-        print(f'流量转换失败 {base}: {exc}')
+def rpc(base, access_token, path):
+    status, data = http(
+        'POST',
+        base + '/api/rpc/client/' + path,
+        {},
+        {'Authorization': 'Bearer ' + access_token},
+    )
+    payload = data.get('json', data) if isinstance(data, dict) else data
+    return status == 200, payload, status
+
+
+def pool_state(base, access_token):
+    ok, payload, status = rpc(base, access_token, 'trafficPool/get')
+    if not ok:
+        print(f'读取流量池失败 {base}: HTTP {status} {str(payload)[:200]}')
+        return None
+    return payload
+
+
+def run_on_base(base, email, password):
+    print(f'尝试站点：{base}')
+    refresh_token = sign_in(base, email, password)
+    if not refresh_token:
         return False
+    access_token = get_access_token(base, refresh_token)
+    if not access_token:
+        return False
+
+    before = pool_state(base, access_token)
+    if before is None:
+        return False
+
+    claimable = int(before.get('claimableBytes', 0) or 0)
+    balance = int(before.get('balanceBytes', 0) or 0)
+    print(f'当前可领：{mb(claimable)}MB，余额：{mb(balance)}MB，下次：{before.get("claimAvailableAt")}')
+
+    if claimable <= 0:
+        print('今天已签到或暂无可领流量，无需重复签到。')
+        return True
+
+    ok, payload, status = rpc(base, access_token, 'trafficPool/checkIn')
+    if not ok:
+        code = payload.get('code') if isinstance(payload, dict) else None
+        if code == 'CHECK_IN_UNAVAILABLE':
+            again = pool_state(base, access_token)
+            if again is not None and int(again.get('claimableBytes', 0) or 0) <= 0:
+                print('签到窗口刚关闭，复查显示已领取，判定为已完成。')
+                return True
+        print(f'签到请求失败 {base}: HTTP {status} {str(payload)[:200]}')
+        return False
+
+    after = pool_state(base, access_token)
+    if after is None:
+        print('签到后复查失败，无法确认是否到账。')
+        return False
+    after_claimable = int(after.get('claimableBytes', 0) or 0)
+    after_balance = int(after.get('balanceBytes', 0) or 0)
+    if after_claimable > 0:
+        print(f'签到后仍有 {mb(after_claimable)}MB 可领，判定失败。')
+        return False
+    if after_balance < balance:
+        print('签到后余额没有增加，判定失败。')
+        return False
+    print(f'签到成功并已复查：余额 {mb(after_balance)}MB，本次到账 {mb(after_balance - balance)}MB。')
+    return True
 
 
 def main():
-    env = load_env()
+    env = dict(os.environ)
     bases = parse_base_urls(env)
     email = env.get('EMAIL')
     password = env.get('PASSWORD')
@@ -97,38 +151,10 @@ def main():
     if not email or not password:
         raise SystemExit('EMAIL 或 PASSWORD 未配置')
 
-    token = None
-    used_base = None
     for base in bases:
-        print(f'尝试登录：{base}')
-        candidate = login(base, email, password)
-        if candidate:
-            token = candidate
-            used_base = base
-            print(f'登录成功：{base}')
-            break
-    if not token:
-        raise SystemExit('所有域名登录失败，签到未完成')
-
-    if not checkin(used_base, token):
-        raise SystemExit('签到请求失败')
-
-    data = get_user_info(used_base, token)
-    if data is None:
-        raise SystemExit('获取用户信息失败')
-
-    try:
-        traffic = int(int(data['transfer_checkin']) / 1024 / 1024)
-    except Exception as exc:
-        print(f'解析待转换流量失败: {exc}')
-        raise SystemExit('解析待转换流量失败')
-    print(f'签到获得的剩余流量: {traffic}MB')
-
-    if traffic > 0:
-        if not convert_traffic(used_base, token, traffic):
-            raise SystemExit('流量转换失败')
-    else:
-        print('没有需要转换的流量，明天再来吧！')
+        if run_on_base(base, email, password):
+            return
+    raise SystemExit('所有域名签到失败，任务未完成')
 
 
 if __name__ == '__main__':
