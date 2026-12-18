@@ -1,8 +1,7 @@
 name: Python
 
 on:
-  schedule:
-    - cron: '0 2 * * *'  # 每天 UTC 时间 2:00 执行，即北京时间 10:00
+  # 由博客服务器按随机时间调用 workflow_dispatch；不再用固定 cron，避免每天精确同一时刻
   workflow_dispatch:
 
 jobs:
